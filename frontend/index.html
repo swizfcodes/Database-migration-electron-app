@@ -628,11 +628,11 @@ LIMIT 10;"></textarea>
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
-                            completedTables: window.completedTablesList,  // ✅ NOW DEFINED
-                            remainingTables: selectedTables.slice(tableIndex + 1),  // ✅ CORRECT INDEX
+                            completedTables: window.completedTablesList,
+                            remainingTables: selectedTables.slice(tableIndex + 1),
                             sourceConfig: JSON.stringify(sourceConfig),
                             targetConfig: JSON.stringify(targetConfig),
-                            direction: currentMigrationDirection,  // ✅ CORRECT VARIABLE
+                            direction: currentMigrationDirection,
                             timestamp: Date.now()
                             })
                         });

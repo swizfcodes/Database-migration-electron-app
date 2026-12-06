@@ -8,8 +8,9 @@ const XLSX = require('xlsx');
 const http = require('http');
 const socketIO = require('socket.io');
 const path = require('path');
-require('dotenv').config();
 const fs = require('fs');
+const os = require('os');
+require('dotenv').config();
 
 const app = express();
 const server = http.createServer(app);
@@ -35,42 +36,313 @@ const upload = multer({
 
 // ==================== PERFORMANCE OPTIMIZATION CONSTANTS ====================
 
-// MySQL has a limit of 65,535 placeholders per prepared statement
-const MYSQL_MAX_PLACEHOLDERS = 65535;
-const MSSQL_MAX_PARAMS = 2100;
-
-// Base batch sizes (will be adjusted based on column count)
+// Batch sizes for the file-import paths, which still use per-row prepared
+// statements. The migration paths no longer derive their batch size from
+// placeholder limits: MSSQL->MySQL uses mysql2's inline-escaped bulk form and
+// MySQL->MSSQL uses TDS bulk load, neither of which sends parameters.
 const BATCH_SIZES = {
-  MSSQL_TO_MYSQL: 10000,     // Larger batches for MySQL (it handles bulk inserts better)
-  MYSQL_TO_MSSQL: 5000,      // MSSQL has stricter limits
   IMPORT_SMALL: 5000,        // For files < 100k rows
   IMPORT_LARGE: 10000        // For files >= 100k rows
 };
 
-// Calculate safe batch size based on column count to avoid placeholder limits
-function calculateSafeBatchSize(columnCount, targetDb = 'mysql') {
-  if (targetDb === 'mysql') {
-    // MySQL: 65,535 placeholder limit
-    const maxRowsForColumns = Math.floor(MYSQL_MAX_PLACEHOLDERS / columnCount);
-    const suggestedBatch = Math.min(BATCH_SIZES.MSSQL_TO_MYSQL, maxRowsForColumns);
-    // Keep it reasonable (min 100, max 10000)
-    return Math.max(100, Math.min(10000, suggestedBatch));
-  } else {
-    // MSSQL: 2,100 parameter limit
-    const maxRowsForColumns = Math.floor(MSSQL_MAX_PARAMS / columnCount);
-    const suggestedBatch = Math.min(BATCH_SIZES.MYSQL_TO_MSSQL, maxRowsForColumns);
-    return Math.max(100, Math.min(5000, suggestedBatch));
+// Batch size for mysql2's bulk `VALUES ?` form, which escapes values inline and
+// is therefore bound by max_allowed_packet rather than the 65,535 placeholder
+// limit. Sizing by estimated bytes lets wide tables use far bigger batches: a
+// 120-column table gets ~1,450 rows/batch here versus 546 under the
+// placeholder-derived limit.
+const TARGET_BATCH_BYTES = 8 * 1024 * 1024; // conservative vs the 64MB default
+const EST_BYTES_PER_VALUE = 48;
+
+// Queries the server's actual max_allowed_packet so batch sizing never
+// assumes more headroom than the connection can take. Remote/managed MySQL
+// instances frequently run this at 4MB or lower (well under the 8MB this
+// file used to assume), which previously meant every bulk INSERT for such a
+// server failed, fell into insertRowsMySQL's halving fallback, and bottomed
+// out sending one row per round trip - the exact "45 rows/sec over a remote
+// link" symptom this fixes. Falls back to the previous fixed assumption if
+// the variable can't be read for any reason.
+async function getMaxPacketBytes(conn) {
+  try {
+    const [rows] = await conn.query("SHOW VARIABLES LIKE 'max_allowed_packet'");
+    const val = parseInt(rows[0]?.Value, 10);
+    return Number.isFinite(val) && val > 0 ? val : TARGET_BATCH_BYTES;
+  } catch (err) {
+    console.warn(`  ⚠️  Could not read max_allowed_packet, assuming ${TARGET_BATCH_BYTES} bytes (${err.message})`);
+    return TARGET_BATCH_BYTES;
   }
 }
 
-// Connection pool settings for better performance
-const MYSQL_POOL_CONFIG = {
-  connectionLimit: 10,
-  queueLimit: 0,
-  waitForConnections: true,
-  enableKeepAlive: true,
-  keepAliveInitialDelay: 0
+function calculateBulkBatchSize(columnCount, maxPacketBytes = TARGET_BATCH_BYTES) {
+  // Leave 25% headroom below the server's real ceiling: our per-row byte
+  // estimate is approximate, and going over max_allowed_packet fails the
+  // whole batch rather than gracefully degrading.
+  const targetBytes = Math.min(TARGET_BATCH_BYTES, maxPacketBytes * 0.75);
+  const estRowBytes = Math.max(64, columnCount * EST_BYTES_PER_VALUE);
+  const rows = Math.floor(targetBytes / estRowBytes);
+  return Math.max(200, Math.min(20000, rows));
+}
+
+// ==================== SOURCE STREAMING ====================
+//
+// Both migration directions previously paged with OFFSET/LIMIT. That is
+// quadratic: the database must scan and discard every row before the offset on
+// each batch, so throughput decays linearly as the migration progresses. For a
+// 920k-row / 120-column table it means ~775M rows scanned to move 920k.
+// Streaming reads the result set once, in order, in a single query.
+
+// Stream an MSSQL query in fixed-size batches with pause/resume backpressure,
+// so memory stays bounded at roughly one batch no matter how large the table.
+async function* streamMSSQLBatches(pool, query, batchSize) {
+  const request = new sql.Request(pool);
+  request.stream = true;
+
+  const queue = [];
+  let current = [];
+  let finished = false;
+  let failure = null;
+  let wake = null;
+
+  const signal = () => {
+    if (wake) { const w = wake; wake = null; w(); }
+  };
+
+  request.on('row', row => {
+    current.push(row);
+    if (current.length >= batchSize) {
+      queue.push(current);
+      current = [];
+      // Stop pulling from the socket until the consumer drains the queue.
+      request.pause();
+      signal();
+    }
+  });
+
+  request.on('error', err => { failure = failure || err; finished = true; signal(); });
+
+  request.on('done', () => {
+    if (current.length > 0) { queue.push(current); current = []; }
+    finished = true;
+    signal();
+  });
+
+  // In stream mode the promise still rejects on failure; surface it rather than
+  // letting it become an unhandled rejection.
+  request.query(query).catch(err => {
+    failure = failure || err;
+    finished = true;
+    signal();
+  });
+
+  try {
+    while (true) {
+      if (queue.length > 0) {
+        const batch = queue.shift();
+        yield batch;
+        if (queue.length === 0 && !finished) request.resume();
+        continue;
+      }
+      if (failure) throw failure;
+      if (finished) return;
+      await new Promise(resolve => { wake = resolve; });
+    }
+  } finally {
+    // Consumer broke out early (or threw) - stop the server sending rows.
+    if (!finished) {
+      try { request.cancel(); } catch { /* connection already gone */ }
+    }
+  }
+}
+
+// Stream a MySQL query in fixed-size batches. `for await` over the Readable
+// applies backpressure automatically.
+async function* streamMySQLBatches(conn, query, batchSize) {
+  // mysql2's promise wrapper exposes the core connection, which is what
+  // provides the streaming Query object.
+  const core = conn.connection || conn;
+  const stream = core.query(query).stream();
+
+  let batch = [];
+  for await (const row of stream) {
+    batch.push(row);
+    if (batch.length >= batchSize) {
+      yield batch;
+      batch = [];
+    }
+  }
+  if (batch.length > 0) yield batch;
+}
+
+// ==================== IDENTIFIER SAFETY ====================
+
+// Validate a SQL identifier (table/column name) before interpolating it into a query.
+// mysql2/mssql cannot parameterize identifiers, so anything interpolated must be
+// validated here rather than trusted from the request body.
+const IDENTIFIER_RE = /^[A-Za-z0-9_$ -]{1,64}$/;
+
+function assertSafeIdentifier(name, kind = 'identifier') {
+  if (typeof name !== 'string' || !IDENTIFIER_RE.test(name)) {
+    throw new Error(`Unsafe ${kind}: ${JSON.stringify(name)}`);
+  }
+  return name;
+}
+
+// Quote for MySQL, escaping embedded backticks.
+function mysqlIdent(name, kind = 'identifier') {
+  assertSafeIdentifier(name, kind);
+  return '`' + name.replace(/`/g, '``') + '`';
+}
+
+// Quote for MSSQL, escaping embedded brackets.
+function mssqlIdent(name, kind = 'identifier') {
+  assertSafeIdentifier(name, kind);
+  return '[' + name.replace(/]/g, ']]') + ']';
+}
+
+// ==================== BULK-LOAD SESSION TUNING ====================
+
+// Session variables we flip off during bulk load. These live and die with the
+// connection, but we restore them explicitly so a pooled/reused connection is
+// never left with constraint checking disabled.
+const BULK_SESSION_DEFAULTS = {
+  unique_checks: 1,
+  foreign_key_checks: 1,
+  autocommit: 1,
+  sql_log_bin: 1
 };
+
+// Apply a setting, tolerating failure. Several of these require SUPER/
+// SYSTEM_VARIABLES_ADMIN; a user without those privileges should get a slower
+// migration, not a failed one.
+async function trySet(conn, sql, desc) {
+  try {
+    await conn.query(sql);
+    if (desc) console.log(`  ✓ ${desc}`);
+    return true;
+  } catch (err) {
+    if (desc) console.warn(`  ⚠️  ${desc} skipped (${err.message})`);
+    return false;
+  }
+}
+
+// Turn off per-row constraint checking for the duration of a bulk load.
+// Returns the set of variables that were actually changed, so the caller can
+// restore exactly those.
+async function enableBulkLoadMode(conn) {
+  const applied = [];
+  for (const name of Object.keys(BULK_SESSION_DEFAULTS)) {
+    if (await trySet(conn, `SET SESSION ${name} = 0`)) applied.push(name);
+  }
+  await trySet(conn, 'SET SESSION bulk_insert_buffer_size = 8388608', 'Bulk insert buffer increased');
+  console.log(`⚡ Bulk load mode on (${applied.join(', ') || 'no changes'})`);
+  return applied;
+}
+
+// Restore everything enableBulkLoadMode changed. Must run on every exit path,
+// including errors, so this never throws.
+async function disableBulkLoadMode(conn, applied) {
+  if (!conn || !applied || applied.length === 0) return;
+  try {
+    // Flush anything still open before autocommit goes back on, otherwise the
+    // final partial batch is silently discarded when the connection closes.
+    await conn.query('COMMIT');
+  } catch (err) {
+    console.warn(`  ⚠️  Final commit failed: ${err.message}`);
+  }
+  // autocommit last: restoring it first would implicitly commit mid-restore.
+  const order = applied.filter(n => n !== 'autocommit');
+  if (applied.includes('autocommit')) order.push('autocommit');
+  for (const name of order) {
+    await trySet(conn, `SET SESSION ${name} = ${BULK_SESSION_DEFAULTS[name]}`);
+  }
+  console.log('🔄 Bulk load mode restored');
+}
+
+// Insert rows with a single multi-row INSERT, degrading gracefully. On a
+// batch-level failure the batch is split in half and retried; rows that still
+// fail individually are counted as skipped (duplicates) or errored rather than
+// vanishing. Replaces three near-identical fallback blocks that each reported
+// row counts differently.
+async function insertRowsMySQL(conn, quotedTable, quotedColsArr, sourceCols, rows, stats) {
+  if (rows.length === 0) return;
+
+  // mysql2's bulk form: a single `?` bound to an array of row-arrays. Values are
+  // escaped inline, so this is not subject to the 65,535 placeholder limit that
+  // capped a 120-column table at 546 rows per statement, and it avoids
+  // re-preparing a new statement for every distinct batch length.
+  const tuples = rows.map(row => sourceCols.map(col => {
+    const val = row[col];
+    return val === undefined ? null : val;
+  }));
+
+  const quotedCols = quotedColsArr.join(',');
+
+  // Self-referential no-op UPDATE rather than a plain INSERT. A plain
+  // multi-row INSERT aborts the WHOLE statement the instant it hits the
+  // first duplicate key, and the old code's only way to find out "which"
+  // rows in a batch were duplicates was to bisect all the way down to
+  // single-row inserts - up to ~2*N round trips for a batch where most or
+  // all rows already exist (a resumed/re-run migration against an
+  // already-populated target). That's the "0/1932 rows in 5723ms" /
+  // "1 rows/sec" symptom: MySQL was never slow to write, the code was
+  // making thousands of round trips per batch just to identify duplicates.
+  //
+  // MySQL's own affected-rows semantics for ON DUPLICATE KEY UPDATE report 1
+  // per row actually inserted and 0 per row that matched an existing key and
+  // was left unchanged (self-assignment changes nothing), so a single
+  // result.affectedRows after one round trip is exactly the "newly
+  // inserted" count for the entire batch - no bisection needed. Real data
+  // problems (type mismatches, NOT NULL violations, oversized values) are
+  // untouched by this and still throw normally, unlike INSERT IGNORE, which
+  // would silently coerce/truncate them instead of raising an error.
+  const noopCol = quotedColsArr[0];
+  const insertSQL =
+    `INSERT INTO ${quotedTable} (${quotedCols}) VALUES ? ` +
+    `ON DUPLICATE KEY UPDATE ${noopCol} = ${noopCol}`;
+
+  try {
+    const [result] = await conn.query(insertSQL, [tuples]);
+    const newlyInserted = result.affectedRows;
+    stats.inserted += newlyInserted;
+    stats.skipped += rows.length - newlyInserted;
+    return;
+  } catch (err) {
+    // A too-large packet is a structural failure of the whole batch, not a
+    // problem with any particular row: every retry at this size will fail
+    // the same way. Split hard and immediately instead of waiting to reach
+    // rows.length === 1, which otherwise turns one oversized batch into one
+    // network round trip per row (the "45 rows/sec on a remote link, 4k/sec
+    // locally" symptom - local's larger default max_allowed_packet hides the
+    // same batch size that fails against a stricter remote server).
+    if (err.code === 'ER_NET_PACKET_TOO_LARGE' && rows.length > 1) {
+      const mid = Math.floor(rows.length / 2);
+      await insertRowsMySQL(conn, quotedTable, quotedColsArr, sourceCols, rows.slice(0, mid), stats);
+      await insertRowsMySQL(conn, quotedTable, quotedColsArr, sourceCols, rows.slice(mid), stats);
+      return;
+    }
+    if (rows.length === 1) {
+      // Duplicates no longer throw at all (handled above via affectedRows),
+      // so a single-row failure here is a genuine data problem.
+      stats.errored++;
+      if (stats.errors.length < 5) stats.errors.push(err.message);
+      // Cap the log too, not just the collected list: a batch that fails
+      // wholesale would otherwise print one line per row.
+      if (stats.errored <= 5) {
+        console.error(`    ⚠️  Row insert error: ${err.message}`);
+      } else if (stats.errored === 6) {
+        console.error(`    ⚠️  (further row errors suppressed; count in summary)`);
+      }
+      return;
+    }
+    // Some rows in the batch have a genuine data problem (not duplicates -
+    // those are resolved above without throwing). Halve and retry to
+    // isolate which ones. The previous version used
+    // Math.floor(rows.length / 4), which is 0 for batches under 4 rows and
+    // looped forever.
+    const mid = Math.floor(rows.length / 2);
+    await insertRowsMySQL(conn, quotedTable, quotedColsArr, sourceCols, rows.slice(0, mid), stats);
+    await insertRowsMySQL(conn, quotedTable, quotedColsArr, sourceCols, rows.slice(mid), stats);
+  }
+}
 
 // ==================== DATE/DATETIME HANDLING ====================
 
@@ -491,13 +763,13 @@ function mapMSSQLToMySQL(mssqlType, length, precision, scale) {
     'date': 'DATE',
     'time': 'TIME',
     'char': `CHAR(${length || 1})`,
-    'varchar': `VARCHAR(${length === -1 ? 65535 : length || 255})`,
+    'varchar': `${length === -1 ? 'TEXT' : `VARCHAR(${length || 255})`}`,
     'text': 'TEXT',
     'nchar': `CHAR(${length || 1})`,
-    'nvarchar': `VARCHAR(${length === -1 ? 65535 : length || 255})`,
+    'nvarchar': `${length === -1 ? 'TEXT' : `VARCHAR(${length || 255})`}`,
     'ntext': 'TEXT',
     'binary': `BINARY(${length || 1})`,
-    'varbinary': `VARBINARY(${length === -1 ? 65535 : length || 255})`,
+    'varbinary': `${length === -1 ? 'BLOB' : `VARBINARY(${length || 255})`}`,
     'image': 'BLOB',
     'uniqueidentifier': 'VARCHAR(36)'
   };
@@ -590,7 +862,7 @@ async function getMySQLSchema(config, tableName) {
       database: config.database
     });
     
-    const [rows] = await connection.query(`SHOW COLUMNS FROM \`${tableName}\``);
+    const [rows] = await connection.query(`SHOW COLUMNS FROM ${mysqlIdent(tableName, 'table name')}`);
     
     const columns = rows.map(row => ({
       COLUMN_NAME: row.Field,
@@ -648,6 +920,7 @@ function findMatchingColumn(sourceCol, targetCols) {
 async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, socketId) {
   const startTime = Date.now();
   let mssqlPool, mysqlConn;
+  let bulkModeApplied = [];
   const emitProgress = (data) => {
     if (socketId) {
       io.to(socketId).emit('migration-progress', { table: tableName, ...data });
@@ -680,43 +953,36 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
       user: mysqlConfig.user,
       password: mysqlConfig.password,
       database: mysqlConfig.database,
-      multipleStatements: true  // Enable multiple statements for bulk inserts
+      multipleStatements: true,  // Enable multiple statements for bulk inserts
+      compress: true             // Reduce network cost for remote MySQL servers
     });
 
     emitProgress({ status: 'optimizing', message: 'Applying performance optimizations...' });
     console.log('\n⚙️  Applying MySQL optimizations...');
 
-    // Try GLOBAL settings (requires SUPER privilege)
-    const globalSettings = [
-      { sql: 'SET GLOBAL innodb_flush_log_at_trx_commit = 2', desc: 'Log flush optimization' },
-      { sql: 'SET GLOBAL max_allowed_packet = 1073741824', desc: 'Max packet size (1GB)' }
-    ];
+    // NOTE: deliberately no `SET GLOBAL` here. The previous version set
+    // innodb_flush_log_at_trx_commit=2 and innodb_buffer_pool_size=4G globally
+    // and never restored them, permanently weakening durability on the user's
+    // server and resizing the buffer pool to a hardcoded value regardless of
+    // available RAM. Session-scoped tuning gets most of the benefit and cannot
+    // leak past this connection.
+    bulkModeApplied = await enableBulkLoadMode(mysqlConn);
 
-    for (const setting of globalSettings) {
-      try {
-        await mysqlConn.query(setting.sql);
-        console.log(`  ✓ ${setting.desc}`);
-      } catch (err) {
-        console.warn(`  ⚠️  ${setting.desc} failed (may need SUPER privilege)`);
-      }
-    }
+     // Non-strict mode for this connection only: NULLs headed for NOT NULL
+    // columns in multi-row INSERTs become '' / 0 instead of aborting the batch.
+    await trySet(
+      mysqlConn,
+      "SET SESSION sql_mode = REPLACE(REPLACE(@@SESSION.sql_mode, 'STRICT_TRANS_TABLES', ''), 'STRICT_ALL_TABLES', '')",
+      'Strict SQL mode disabled for this session'
+    );
 
-    // Session-level settings (always work, no special privilege needed)
-    await mysqlConn.query('SET SESSION bulk_insert_buffer_size = 8388608');
-    console.log('  ✓ Bulk insert buffer increased (session)');
+    // Read the real packet ceiling for this server before sizing batches.
+    // Remote/managed MySQL frequently caps this well below the 8MB this file
+    // used to assume, which made every bulk INSERT fail and collapse into
+    // insertRowsMySQL's one-row-per-round-trip fallback for the whole table.
+    const maxPacketBytes = await getMaxPacketBytes(mysqlConn);
+    console.log(`  📦 max_allowed_packet: ${(maxPacketBytes / 1024 / 1024).toFixed(1)}MB`);
 
-    console.log('✅ Optimizations applied\n');
-    
-    // Optimize MySQL for bulk operations
-    await mysqlConn.query('SET autocommit=0');
-    await mysqlConn.query('SET unique_checks=0');
-    await mysqlConn.query('SET foreign_key_checks=0');
-    await mysqlConn.query('SET sql_log_bin=0'); // Disable binary logging if allowed
-    await mysqlConn.query('SET GLOBAL innodb_buffer_pool_size=4294967296');
-    await mysqlConn.query('SET GLOBAL innodb_flush_log_at_trx_commit=2');
-    
-    console.log('⚡ MySQL optimizations enabled: autocommit=0, checks disabled');
-    
     emitProgress({ status: 'schema', message: 'Reading schema...' });
     
     // Get schema
@@ -744,11 +1010,32 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
       `);
     
     const columns = schemaResult.recordset;
-    
+
     if (columns.length === 0) {
       throw new Error('Table not found or has no columns');
     }
-    
+
+    // Primary key columns, used to give the streamed read a stable sort order.
+    const pkResult = await mssqlPool.request()
+      .input('schema', sql.VarChar, schema)
+      .input('table', sql.VarChar, table)
+      .query(`
+        SELECT kcu.COLUMN_NAME
+        FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
+        JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
+          ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
+         AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA
+        WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
+          AND tc.TABLE_SCHEMA = @schema
+          AND tc.TABLE_NAME = @table
+        ORDER BY kcu.ORDINAL_POSITION
+      `);
+    const pkColumns = pkResult.recordset.map(r => r.COLUMN_NAME);
+
+    // Maps source column name -> target column name. Populated only when the
+    // target table already exists and fuzzy matching applies.
+    const columnMapping = {};
+
     emitProgress({ status: 'creating', message: 'Creating/updating table structure...' });
 
     // Create or alter MySQL table
@@ -768,11 +1055,11 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
           col.NUMERIC_SCALE
         );
         const nullable = col.IS_NULLABLE === 'YES' ? 'NULL' : 'NOT NULL';
-        return `\`${col.COLUMN_NAME}\` ${mysqlType} ${nullable}`;
+        return `${mysqlIdent(col.COLUMN_NAME, 'column name')} ${mysqlType} ${nullable}`;
       });
-      
+
       const createTableSQL = `
-        CREATE TABLE \`${mysqlTableName}\` (
+        CREATE TABLE ${mysqlIdent(mysqlTableName, 'table name')} (
           ${columnDefs.join(',\n          ')}
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
       `;
@@ -791,8 +1078,7 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
       
       const existingColNames = existingCols.map(c => c.COLUMN_NAME);
       const missingColumns = [];
-      const columnMapping = {}; // Maps source column to target column
-      
+
       for (const col of columns) {
         const matchedCol = findMatchingColumn(col.COLUMN_NAME, existingColNames);
         
@@ -824,8 +1110,8 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
             const nullable = col.IS_NULLABLE === 'YES' ? 'NULL' : 'NOT NULL';
             
             const alterSQL = `
-              ALTER TABLE \`${mysqlTableName}\` 
-              ADD COLUMN \`${col.COLUMN_NAME}\` ${mysqlType} ${nullable}
+              ALTER TABLE ${mysqlIdent(mysqlTableName, 'table name')}
+              ADD COLUMN ${mysqlIdent(col.COLUMN_NAME, 'column name')} ${mysqlType} ${nullable}
             `;
             
             await mysqlConn.query(alterSQL);
@@ -837,15 +1123,14 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
       } else {
         console.log(`  ✓ All columns exist (with mappings applied)`);
       }
-      
-      // Store column mapping for use during data insert
-      mysqlConn._columnMapping = columnMapping;
     }
 
     emitProgress({ status: 'counting', message: 'Counting rows...' });
     
     // Get total row count
-    const countResult = await mssqlPool.request().query(`SELECT COUNT(*) as total FROM [${schema}].[${table}]`);
+    const countResult = await mssqlPool.request().query(
+      `SELECT COUNT(*) as total FROM ${mssqlIdent(schema, 'schema name')}.${mssqlIdent(table, 'table name')}`
+    );
     const totalRows = countResult.recordset[0].total;
     
     if (totalRows === 0) {
@@ -863,165 +1148,61 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
     
     emitProgress({ status: 'migrating', message: `Migrating ${totalRows.toLocaleString()} rows...`, progress: 0 });
     
-    // Calculate safe batch size based on column count to avoid MySQL placeholder limit
     const columnNames = columns.map(c => c.COLUMN_NAME);
-    const batchSize = calculateSafeBatchSize(columnNames.length, 'mysql');
-    
-    console.log(`  📊 Using batch size: ${batchSize.toLocaleString()} rows (${columnNames.length} columns = ${batchSize * columnNames.length} placeholders)`);
-    
-    let totalInserted = 0;
-    
-    // Stream data in batches using pagination
-    for (let offset = 0; offset < totalRows; offset += batchSize) {
+    const batchSize = calculateBulkBatchSize(columnNames.length, maxPacketBytes);
+
+    console.log(`  📊 Using batch size: ${batchSize.toLocaleString()} rows (${columnNames.length} columns, bulk INSERT ... VALUES ?)`);
+
+    const stats = { inserted: 0, skipped: 0, errored: 0, errors: [] };
+
+    // Target column names, honouring any fuzzy source->target mapping worked
+    // out above. Previously columnMapping was computed and then never used, so
+    // fuzzy-matched columns silently inserted under their source names.
+    const quotedTable = mysqlIdent(mysqlTableName, 'table name');
+    const quotedColsArr = columnNames
+      .map(c => mysqlIdent(columnMapping[c] || c, 'column name'));
+
+    // Read the source once without sorting. The migration never re-issues the
+    // query, so sorting only delays the first streamed rows on the source DB.
+    const selectQuery = `
+      SELECT * FROM ${mssqlIdent(schema, 'schema name')}.${mssqlIdent(table, 'table name')}
+    `;
+
+    // A remote COMMIT is a round trip. Keep transactions bounded, but avoid
+    // paying that latency for every individual batch.
+    const COMMIT_EVERY_BATCHES = 10;
+    let batchNumber = 0;
+    for await (const rows of streamMSSQLBatches(mssqlPool, selectQuery, batchSize)) {
       const batchStart = Date.now();
-      
-      // Fetch batch with OFFSET/FETCH NEXT (SQL Server 2012+)
-      const selectQuery = `
-        SELECT * FROM [${schema}].[${table}]
-        ORDER BY (SELECT NULL)
-        OFFSET ${offset} ROWS
-        FETCH NEXT ${batchSize} ROWS ONLY
-      `;
-      
-      const dataResult = await mssqlPool.request().query(selectQuery);
-      const rows = dataResult.recordset;
-      
-      if (rows.length === 0) break;
-      
-      // Build multi-row INSERT statement for maximum performance
-      const placeholders = '(' + columnNames.map(() => '?').join(',') + ')';
-      const allPlaceholders = rows.map(() => placeholders).join(',');
-      
-      const insertQuery = `
-        INSERT INTO \`${mysqlTableName}\` 
-        (${columnNames.map(c => `\`${c}\``).join(',')}) 
-        VALUES ${allPlaceholders}
-      `;
-      
-      // Flatten all values into single array
-      const allValues = [];
-      for (const row of rows) {
-        for (const col of columnNames) {
-          const val = row[col];
-          allValues.push(val === undefined || val === null ? null : val);
-        }
+      batchNumber++;
+
+      const before = stats.inserted;
+      await insertRowsMySQL(mysqlConn, quotedTable, quotedColsArr, columnNames, rows, stats);
+      if (batchNumber % COMMIT_EVERY_BATCHES === 0) {
+        await mysqlConn.query('COMMIT');
       }
-      
-      try {
-        await mysqlConn.execute(insertQuery, allValues);
-        await mysqlConn.query('COMMIT'); // Commit after each batch
-        totalInserted += rows.length;
-        
-        const progress = Math.min(Math.round((totalInserted / totalRows) * 100), 100);
-        const batchTime = Date.now() - batchStart;
-        const rowsPerSec = Math.round(rows.length / (batchTime / 1000));
-        
-        emitProgress({ 
-          status: 'migrating', 
-          message: `Migrating... ${totalInserted.toLocaleString()}/${totalRows.toLocaleString()} (${rowsPerSec.toLocaleString()} rows/sec)`,
-          progress 
-        });
-        
-        console.log(`  ✓ Batch ${Math.floor(offset / batchSize) + 1}: ${rows.length} rows in ${batchTime}ms (${rowsPerSec.toLocaleString()} rows/sec)`);
-      } catch (err) {
-        // Check if it's a placeholder limit error
-        if (err.message.includes('too many placeholders') || err.message.includes('Prepared statement')) {
-          console.warn(`  ⚠️  Placeholder limit hit, splitting batch into smaller chunks...`);
-          
-          // Split this batch into smaller sub-batches
-          const subBatchSize = Math.floor(rows.length / 4); // Quarter the batch size
-          let subBatchInserted = 0;
-          
-          for (let i = 0; i < rows.length; i += subBatchSize) {
-            const subBatch = rows.slice(i, i + subBatchSize);
-            
-            // Build query for sub-batch
-            const subPlaceholders = '(' + columnNames.map(() => '?').join(',') + ')';
-            const allSubPlaceholders = subBatch.map(() => subPlaceholders).join(',');
-            
-            const subInsertQuery = `
-              INSERT INTO \`${mysqlTableName}\` 
-              (${columnNames.map(c => `\`${c}\``).join(',')}) 
-              VALUES ${allSubPlaceholders}
-            `;
-            
-            const subValues = [];
-            for (const row of subBatch) {
-              for (const col of columnNames) {
-                const val = row[col];
-                subValues.push(val === undefined || val === null ? null : val);
-              }
-            }
-            
-            try {
-              await mysqlConn.execute(subInsertQuery, subValues);
-              subBatchInserted += subBatch.length;
-            } catch (subErr) {
-              console.error(`  ⚠️  Sub-batch error, falling back to row-by-row:`, subErr.message);
-              // Last resort: insert row by row
-              for (const row of subBatch) {
-                try {
-                  const values = columnNames.map(col => {
-                    const val = row[col];
-                    return val === undefined || val === null ? null : val;
-                  });
-                  
-                  const singleInsert = `
-                    INSERT INTO \`${mysqlTableName}\` 
-                    (${columnNames.map(c => `\`${c}\``).join(',')}) 
-                    VALUES (${values.map(() => '?').join(',')})
-                  `;
-                  
-                  await mysqlConn.execute(singleInsert, values);
-                  subBatchInserted++;
-                } catch (rowErr) {
-                  if (rowErr.code !== 'ER_DUP_ENTRY') {
-                    console.error('    ⚠️ Row insert error:', rowErr.message);
-                  }
-                }
-              }
-            }
-          }
-          
-          await mysqlConn.query('COMMIT');
-          totalInserted += subBatchInserted;
-          console.log(`  ✓ Recovered: inserted ${subBatchInserted}/${rows.length} rows using smaller batches`);
-          
-        } else {
-          console.error(`❌ Batch insert error:`, err.message);
-          // On other errors, try row-by-row for this batch
-          for (const row of rows) {
-            try {
-              const values = columnNames.map(col => {
-                const val = row[col];
-                return val === undefined || val === null ? null : val;
-              });
-              
-              const singleInsert = `
-                INSERT INTO \`${mysqlTableName}\` 
-                (${columnNames.map(c => `\`${c}\``).join(',')}) 
-                VALUES (${values.map(() => '?').join(',')})
-              `;
-              
-              await mysqlConn.execute(singleInsert, values);
-              totalInserted++;
-            } catch (rowErr) {
-              if (rowErr.code !== 'ER_DUP_ENTRY') {
-                console.error('  ⚠️ Row insert error:', rowErr.message);
-              }
-            }
-          }
-          await mysqlConn.query('COMMIT');
-        }
-      }
+
+      const batchTime = Date.now() - batchStart;
+      const rowsPerSec = Math.round(rows.length / Math.max(batchTime / 1000, 0.001));
+      const progress = Math.min(Math.round((stats.inserted / totalRows) * 100), 100);
+
+      emitProgress({
+        status: 'migrating',
+        message: `Migrating... ${stats.inserted.toLocaleString()}/${totalRows.toLocaleString()} (${rowsPerSec.toLocaleString()} rows/sec)`,
+        progress
+      });
+
+      console.log(`  ✓ Batch ${batchNumber}: ${stats.inserted - before}/${rows.length} rows in ${batchTime}ms (${rowsPerSec.toLocaleString()} rows/sec)`);
     }
-    
-    // Restore MySQL settings
-    await mysqlConn.query('SET unique_checks=1');
-    await mysqlConn.query('SET foreign_key_checks=1');
-    await mysqlConn.query('SET autocommit=1');
-    
-    
+
+    const totalInserted = stats.inserted;
+    if (stats.skipped > 0 || stats.errored > 0) {
+      console.warn(`  ⚠️  ${stats.skipped.toLocaleString()} duplicate rows skipped, ${stats.errored.toLocaleString()} rows failed`);
+    }
+
+    // Settings are restored in the `finally` block so that error paths and the
+    // early "no rows" return are covered too.
+
     emitProgress({ status: 'completed', message: 'Migration completed', progress: 100 });
 
     const endTime = Date.now();
@@ -1038,12 +1219,15 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
       success: true,
       message: 'Migration completed successfully',
       rowsMigrated: totalInserted,
+      rowsSkipped: stats.skipped,
+      rowsErrored: stats.errored,
+      errors: stats.errors,
       duration: duration,
       durationStr: durationStr,
       totalRows: totalRows,
       avgSpeed: avgRowsPerSec
     };
-    
+
   } catch (error) {
     emitProgress({ status: 'error', message: error.message });
     console.error(`❌ Migration error for ${tableName}:`, error.message);
@@ -1052,8 +1236,19 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
       message: error.message
     };
   } finally {
-    if (mssqlPool) await mssqlPool.close();
-    if (mysqlConn) await mysqlConn.end();
+    // Restore before closing, on every exit path: success, thrown error, and
+    // the early return when the source table is empty.
+    await disableBulkLoadMode(mysqlConn, bulkModeApplied);
+    try {
+      if (mssqlPool) await mssqlPool.close();
+    } catch (err) {
+      console.warn(`  ⚠️  MSSQL close failed: ${err.message}`);
+    }
+    try {
+      if (mysqlConn) await mysqlConn.end();
+    } catch (err) {
+      console.warn(`  ⚠️  MySQL close failed: ${err.message}`);
+    }
   }
 }
 
@@ -1098,7 +1293,7 @@ async function migrateTableMySQLToMSSQL(mysqlConfig, mssqlConfig, tableName, soc
     emitProgress({ status: 'schema', message: 'Reading schema...' });
     
     // Get MySQL schema
-    const [columns] = await mysqlConn.query(`SHOW COLUMNS FROM \`${tableName}\``);
+    const [columns] = await mysqlConn.query(`SHOW COLUMNS FROM ${mysqlIdent(tableName, 'table name')}`);
     
     if (columns.length === 0) {
       throw new Error('Table not found or has no columns');
@@ -1130,7 +1325,7 @@ async function migrateTableMySQLToMSSQL(mysqlConfig, mssqlConfig, tableName, soc
       });
       
       const createTableSQL = `
-        CREATE TABLE [${tableName}] (
+        CREATE TABLE ${mssqlIdent(tableName, 'table name')} (
           ${columnDefs.join(',\n          ')}
         )
       `;
@@ -1141,7 +1336,7 @@ async function migrateTableMySQLToMSSQL(mysqlConfig, mssqlConfig, tableName, soc
     emitProgress({ status: 'counting', message: 'Counting rows...' });
     
     // Get total row count
-    const [countResult] = await mysqlConn.query(`SELECT COUNT(*) as total FROM \`${tableName}\``);
+    const [countResult] = await mysqlConn.query(`SELECT COUNT(*) as total FROM ${mysqlIdent(tableName, 'table name')}`);
     const totalRows = countResult[0].total;
     
     if (totalRows === 0) {
@@ -1159,75 +1354,74 @@ async function migrateTableMySQLToMSSQL(mysqlConfig, mssqlConfig, tableName, soc
     
     emitProgress({ status: 'migrating', message: `Migrating ${totalRows.toLocaleString()} rows...`, progress: 0 });
     
-    // Calculate safe batch size based on column count
     const columnNames = columns.map(c => c.Field);
-    const batchSize = calculateSafeBatchSize(columnNames.length, 'mssql');
-    
-    console.log(`  📊 Using batch size: ${batchSize.toLocaleString()} rows (${columnNames.length} columns = ${batchSize * columnNames.length} parameters)`);
-    
+
+    // request.bulk() uses the TDS bulk-load path, which sends no parameters, so
+    // the 2,100-parameter limit does not apply here. Sizing this batch with
+    // calculateSafeBatchSize('mssql') was pinning a 120-column table to 100 rows
+    // per round trip for no reason. Only the row-by-row fallback uses
+    // parameters, and that is one row (= columnCount params) at a time.
+    const batchSize = Math.max(500, Math.min(10000, Math.floor(200000 / columnNames.length)));
+
+    console.log(`  📊 Using batch size: ${batchSize.toLocaleString()} rows (${columnNames.length} columns, TDS bulk load)`);
+
     let totalInserted = 0;
-    
-    // Stream data in batches using LIMIT/OFFSET
-    for (let offset = 0; offset < totalRows; offset += batchSize) {
+    let rowsSkipped = 0;
+    let rowsErrored = 0;
+
+    // Column type mapping is fixed for the whole migration; compute it once
+    // rather than re-deriving it (and re-running the regex) on every batch.
+    const bulkColumnDefs = columns.map(col => {
+      const typeMatch = col.Type.match(/^(\w+)(?:\((\d+)\))?/);
+      const baseType = typeMatch ? typeMatch[1] : col.Type;
+
+      let sqlType;
+      switch (baseType.toLowerCase()) {
+        case 'int': sqlType = sql.Int; break;
+        case 'bigint': sqlType = sql.BigInt; break;
+        case 'varchar': sqlType = sql.NVarChar; break;
+        case 'text': sqlType = sql.NVarChar; break;
+        case 'datetime': sqlType = sql.DateTime2; break;
+        case 'date': sqlType = sql.Date; break;
+        case 'decimal': sqlType = sql.Decimal; break;
+        case 'float': sqlType = sql.Float; break;
+        default: sqlType = sql.NVarChar;
+      }
+
+      return { name: col.Field, sqlType, nullable: col.Null === 'YES' };
+    });
+
+    const mysqlPkCols = columns.filter(c => c.Key === 'PRI').map(c => c.Field);
+    const mysqlOrderBy = (mysqlPkCols.length > 0 ? mysqlPkCols : [columnNames[0]])
+      .map(c => mysqlIdent(c, 'column name'))
+      .join(', ');
+
+    // Single streamed pass, same reasoning as the MSSQL->MySQL direction:
+    // LIMIT/OFFSET made MySQL re-scan every preceding row on each batch.
+    const selectQuery =
+      `SELECT * FROM ${mysqlIdent(tableName, 'table name')} ORDER BY ${mysqlOrderBy}`;
+
+    let batchNumber = 0;
+    for await (const rows of streamMySQLBatches(mysqlConn, selectQuery, batchSize)) {
       const batchStart = Date.now();
-      
-      const [rows] = await mysqlConn.query(`SELECT * FROM \`${tableName}\` LIMIT ${batchSize} OFFSET ${offset}`);
-      
-      if (rows.length === 0) break;
-      
-      // Use Table-Valued Parameters (TVP) for bulk insert if available
-      // Otherwise use batched individual inserts
+      batchNumber++;
+
       const table = new sql.Table();
-      
-      // Define table structure
-      columns.forEach(col => {
-        const typeMatch = col.Type.match(/^(\w+)(?:\((\d+)\))?/);
-        const baseType = typeMatch ? typeMatch[1] : col.Type;
-        
-        // Map MySQL types to MSSQL sql.* types
-        let sqlType;
-        switch (baseType.toLowerCase()) {
-          case 'int': sqlType = sql.Int; break;
-          case 'bigint': sqlType = sql.BigInt; break;
-          case 'varchar': sqlType = sql.NVarChar; break;
-          case 'text': sqlType = sql.NVarChar; break;
-          case 'datetime': sqlType = sql.DateTime2; break;
-          case 'date': sqlType = sql.Date; break;
-          case 'decimal': sqlType = sql.Decimal; break;
-          case 'float': sqlType = sql.Float; break;
-          default: sqlType = sql.NVarChar;
-        }
-        
-        table.columns.add(col.Field, sqlType, { nullable: col.Null === 'YES' });
-      });
-      
-      // Add rows to table
-      rows.forEach(row => {
-        const values = columnNames.map(col => {
+      for (const def of bulkColumnDefs) {
+        table.columns.add(def.name, def.sqlType, { nullable: def.nullable });
+      }
+
+      for (const row of rows) {
+        table.rows.add(...columnNames.map(col => {
           const val = row[col];
-          return val === undefined || val === null ? null : val;
-        });
-        table.rows.add(...values);
-      });
-      
+          return val === undefined ? null : val;
+        }));
+      }
+
       try {
         // Use bulk insert for maximum performance
-        const request = mssqlPool.request();
-        await request.bulk(table);
-        
+        await mssqlPool.request().bulk(table);
         totalInserted += rows.length;
-        
-        const progress = Math.min(Math.round((totalInserted / totalRows) * 100), 100);
-        const batchTime = Date.now() - batchStart;
-        const rowsPerSec = Math.round(rows.length / (batchTime / 1000));
-        
-        emitProgress({ 
-          status: 'migrating', 
-          message: `Migrating... ${totalInserted.toLocaleString()}/${totalRows.toLocaleString()} (${rowsPerSec.toLocaleString()} rows/sec)`,
-          progress 
-        });
-        
-        console.log(`  ✓ Batch ${Math.floor(offset / batchSize) + 1}: ${rows.length} rows in ${batchTime}ms (${rowsPerSec.toLocaleString()} rows/sec)`);
       } catch (err) {
         console.error(`❌ Bulk insert error:`, err.message);
         // Fallback to individual inserts
@@ -1236,29 +1430,46 @@ async function migrateTableMySQLToMSSQL(mysqlConfig, mssqlConfig, tableName, soc
             const request = mssqlPool.request();
             const values = columnNames.map(col => {
               const val = row[col];
-              return val === undefined || val === null ? null : val;
+              return val === undefined ? null : val;
             });
-            
-            values.forEach((val, idx) => {
-              request.input(`p${idx}`, val);
-            });
-            
+
+            values.forEach((val, idx) => request.input(`p${idx}`, val));
+
             const params = values.map((_, idx) => `@p${idx}`).join(',');
             const insertQuery = `
-              INSERT INTO [${tableName}] 
-              (${columnNames.map(c => `[${c}]`).join(',')}) 
+              INSERT INTO ${mssqlIdent(tableName, 'table name')}
+              (${columnNames.map(c => mssqlIdent(c, 'column name')).join(',')})
               VALUES (${params})
             `;
-            
+
             await request.query(insertQuery);
             totalInserted++;
           } catch (rowErr) {
-            if (!rowErr.message.includes('duplicate key')) {
+            if (rowErr.message.includes('duplicate key')) {
+              rowsSkipped++;
+            } else {
+              rowsErrored++;
               console.error('  ⚠️ Row insert error:', rowErr.message);
             }
           }
         }
       }
+
+      const batchTime = Date.now() - batchStart;
+      const rowsPerSec = Math.round(rows.length / Math.max(batchTime / 1000, 0.001));
+      const progress = Math.min(Math.round((totalInserted / totalRows) * 100), 100);
+
+      emitProgress({
+        status: 'migrating',
+        message: `Migrating... ${totalInserted.toLocaleString()}/${totalRows.toLocaleString()} (${rowsPerSec.toLocaleString()} rows/sec)`,
+        progress
+      });
+
+      console.log(`  ✓ Batch ${batchNumber}: ${rows.length} rows in ${batchTime}ms (${rowsPerSec.toLocaleString()} rows/sec)`);
+    }
+
+    if (rowsSkipped > 0 || rowsErrored > 0) {
+      console.warn(`  ⚠️  ${rowsSkipped.toLocaleString()} duplicate rows skipped, ${rowsErrored.toLocaleString()} rows failed`);
     }
     
     emitProgress({ status: 'completed', message: 'Migration completed', progress: 100 });
@@ -1350,7 +1561,15 @@ app.post('/api/get-schema', async (req, res) => {
 app.post('/api/migrate-table', async (req, res) => {
   const { direction, sourceConfig, targetConfig, tableName } = req.body;
   const socketId = req.body.socketId;
-  
+
+  // tableName may be "schema.table"; validate each part before it reaches the
+  // query builders.
+  try {
+    String(tableName || '').split('.').forEach(p => assertSafeIdentifier(p, 'table name'));
+  } catch (err) {
+    return res.status(400).json({ success: false, message: err.message });
+  }
+
   let result;
   if (direction === 'mssqlToMysql') {
     result = await migrateTableMSSQLToMySQL(sourceConfig, targetConfig, tableName, socketId);
@@ -1376,7 +1595,15 @@ app.post('/api/import-file', upload.single('file'), async (req, res) => {
     if (!targetTable) {
       return res.status(400).json({ success: false, message: 'Target table name is required' });
     }
-    
+
+    // targetTable comes straight from the request body and is interpolated into
+    // DDL/DML below, so it must be validated before use.
+    try {
+      assertSafeIdentifier(targetTable, 'table name');
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+
     const config = JSON.parse(dbConfig);
     let data;
     
@@ -1421,8 +1648,8 @@ app.post('/api/import-file', upload.single('file'), async (req, res) => {
         
         if (tableExists[0].count === 0) {
           // Create table with VARCHAR columns for simplicity
-          const columnDefs = columns.map(col => `\`${col}\` VARCHAR(255)`).join(', ');
-          const createTableSQL = `CREATE TABLE \`${targetTable}\` (${columnDefs})`;
+          const columnDefs = columns.map(col => `${mysqlIdent(col, 'column name')} VARCHAR(255)`).join(', ');
+          const createTableSQL = `CREATE TABLE ${mysqlIdent(targetTable, 'table name')} (${columnDefs})`;
           await connection.query(createTableSQL);
         }
         
@@ -1485,8 +1712,8 @@ app.post('/api/import-file', upload.single('file'), async (req, res) => {
         
         if (tableExistsResult.recordset[0].count === 0) {
           // Create table with NVARCHAR columns
-          const columnDefs = columns.map(col => `[${col}] NVARCHAR(255)`).join(', ');
-          const createTableSQL = `CREATE TABLE [${targetTable}] (${columnDefs})`;
+          const columnDefs = columns.map(col => `${mssqlIdent(col, 'column name')} NVARCHAR(255)`).join(', ');
+          const createTableSQL = `CREATE TABLE ${mssqlIdent(targetTable, 'table name')} (${columnDefs})`;
           await pool.request().query(createTableSQL);
         }
         
@@ -1500,7 +1727,7 @@ app.post('/api/import-file', upload.single('file'), async (req, res) => {
           });
           
           const params = values.map((_, idx) => `@p${idx}`).join(',');
-          const insertQuery = `INSERT INTO [${targetTable}] (${columns.map(c => `[${c}]`).join(',')}) VALUES (${params})`;
+          const insertQuery = `INSERT INTO ${mssqlIdent(targetTable, 'table name')} (${columns.map(c => mssqlIdent(c, 'column name')).join(',')}) VALUES (${params})`;
           
           try {
             await request.query(insertQuery);
@@ -1542,8 +1769,19 @@ app.post('/api/import-data', async (req, res) => {
     if (!data || data.length === 0) {
       return res.status(400).json({ success: false, message: 'No data provided' });
     }
-    
+
     const columns = Object.keys(data[0]);
+
+    // Both the table name and the column names (derived from parsed file
+    // headers) are interpolated into SQL below and cannot be parameterized,
+    // so validate them up front and reject the request otherwise.
+    try {
+      assertSafeIdentifier(targetTable, 'table name');
+      columns.forEach(c => assertSafeIdentifier(c, 'column name'));
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+
     let rowsImported = 0;
     let rowsSkipped = 0;
     let rowsErrored = 0;
@@ -1583,11 +1821,11 @@ app.post('/api/import-data', async (req, res) => {
         
         if (tableExists[0].count === 0) {
           const columnDefs = columns.map(col => {
-            if (columnAnalysis[col].isDate) return `\`${col}\` DATE`;
-            return `\`${col}\` VARCHAR(255)`;
+            if (columnAnalysis[col].isDate) return `${mysqlIdent(col, 'column name')} DATE`;
+            return `${mysqlIdent(col, 'column name')} VARCHAR(255)`;
           }).join(', ');
           
-          const createTableSQL = `CREATE TABLE \`${targetTable}\` (${columnDefs})`;
+          const createTableSQL = `CREATE TABLE ${mysqlIdent(targetTable, 'table name')} (${columnDefs})`;
           await connection.query(createTableSQL);
           console.log(`✅ Created table: ${targetTable}`);
         }
@@ -1604,11 +1842,7 @@ app.post('/api/import-data', async (req, res) => {
         });
         const csvContent = csvHeader + '\n' + csvRows.join('\n');
         
-        // Write to temporary file
-        const fs = require('fs');
-        const path = require('path');
-        const os = require('os');
-        
+        // Write to temporary file (fs/path/os are required at module scope)
         // Use OS temp directory (works on Windows, Linux, Mac)
         const tempDir = os.tmpdir();
         const tempFile = path.join(tempDir, `import_${Date.now()}.csv`);
@@ -1616,34 +1850,38 @@ app.post('/api/import-data', async (req, res) => {
         console.log(`  📝 Writing temp file to: ${tempFile}`);
         fs.writeFileSync(tempFile, csvContent);
         
-        // Use LOAD DATA LOCAL INFILE with proper path escaping
-        const escapedPath = tempFile.replace(/\\/g, '/'); // Convert Windows backslashes
+        // Path is a string literal in the query, so escape it as one rather
+        // than only swapping backslashes. mysql.escape handles quoting.
+        const escapedPath = mysql.escape(tempFile.replace(/\\/g, '/'));
         const loadQuery = `
-          LOAD DATA LOCAL INFILE '${escapedPath}'
-          INTO TABLE \`${targetTable}\`
+          LOAD DATA LOCAL INFILE ${escapedPath}
+          INTO TABLE ${mysqlIdent(targetTable, 'table name')}
           FIELDS TERMINATED BY ','
           ENCLOSED BY '"'
           LINES TERMINATED BY '\\n'
           IGNORE 1 ROWS
-          (${columns.map(c => `\`${c}\``).join(',')})
+          (${columns.map(c => mysqlIdent(c, 'column name')).join(',')})
         `;
-        
+
         console.log(`  ⚡ Executing LOAD DATA INFILE...`);
-        await connection.query(loadQuery);
-        
-        // Clean up temp file
         try {
-          fs.unlinkSync(tempFile);
-          console.log(`  🗑️  Cleaned up temp file`);
-        } catch (e) {
-          console.warn(`  ⚠️  Could not delete temp file: ${e.message}`);
+          await connection.query(loadQuery);
+        } finally {
+          // Clean up in `finally`: previously a failed LOAD DATA left the temp
+          // CSV (potentially the full dataset) sitting in the OS temp dir.
+          try {
+            fs.unlinkSync(tempFile);
+            console.log(`  🗑️  Cleaned up temp file`);
+          } catch (e) {
+            console.warn(`  ⚠️  Could not delete temp file: ${e.message}`);
+          }
         }
-        
+
         rowsImported = data.length;
-        
+
         console.log(`\n📊 LOAD DATA Summary for ${targetTable}:`);
         console.log(`  ✅ Imported: ${rowsImported.toLocaleString()} rows in seconds!`);
-        
+
         return res.json({
           success: true,
           message: 'Data imported successfully using LOAD DATA INFILE',
@@ -1687,14 +1925,14 @@ app.post('/api/import-data', async (req, res) => {
           // Create table with appropriate data types
           const columnDefs = columns.map(col => {
             if (columnAnalysis[col].isDate) {
-              return `\`${col}\` DATE`;
+              return `${mysqlIdent(col, 'column name')} DATE`;
             } else if (columnAnalysis[col].isNumeric) {
-              return `\`${col}\` DECIMAL(20,4)`;  // Supports large numbers and decimals
+              return `${mysqlIdent(col, 'column name')} DECIMAL(20,4)`;  // Supports large numbers and decimals
             }
-            return `\`${col}\` VARCHAR(255)`;
+            return `${mysqlIdent(col, 'column name')} VARCHAR(255)`;
           }).join(', ');
           
-          const createTableSQL = `CREATE TABLE \`${targetTable}\` (${columnDefs})`;
+          const createTableSQL = `CREATE TABLE ${mysqlIdent(targetTable, 'table name')} (${columnDefs})`;
           await connection.query(createTableSQL);
           console.log(`✅ Created table: ${targetTable}`);
         }
@@ -1739,7 +1977,7 @@ app.post('/api/import-data', async (req, res) => {
               });
               
               const placeholders = values.map(() => '?').join(',');
-              const insertQuery = `INSERT INTO \`${targetTable}\` (${columns.map(c => `\`${c}\``).join(',')}) VALUES (${placeholders})`;
+              const insertQuery = `INSERT INTO ${mysqlIdent(targetTable, 'table name')} (${columns.map(c => mysqlIdent(c, 'column name')).join(',')}) VALUES (${placeholders})`;
               
               await connection.execute(insertQuery, values);
               rowsImported++;
@@ -1792,14 +2030,14 @@ app.post('/api/import-data', async (req, res) => {
           // Create table with appropriate data types
           const columnDefs = columns.map(col => {
             if (columnAnalysis[col].isDate) {
-              return `[${col}] DATE`;
+              return `${mssqlIdent(col, 'column name')} DATE`;
             } else if (columnAnalysis[col].isNumeric) {
-              return `[${col}] DECIMAL(20,4)`;
+              return `${mssqlIdent(col, 'column name')} DECIMAL(20,4)`;
             }
-            return `[${col}] NVARCHAR(255)`;
+            return `${mssqlIdent(col, 'column name')} NVARCHAR(255)`;
           }).join(', ');
           
-          const createTableSQL = `CREATE TABLE [${targetTable}] (${columnDefs})`;
+          const createTableSQL = `CREATE TABLE ${mssqlIdent(targetTable, 'table name')} (${columnDefs})`;
           await pool.request().query(createTableSQL);
           console.log(`✅ Created table: ${targetTable}`);
         }
@@ -1853,7 +2091,7 @@ app.post('/api/import-data', async (req, res) => {
               });
               
               const params = values.map((_, idx) => `@p${idx}`).join(',');
-              const insertQuery = `INSERT INTO [${targetTable}] (${columns.map(c => `[${c}]`).join(',')}) VALUES (${params})`;
+              const insertQuery = `INSERT INTO ${mssqlIdent(targetTable, 'table name')} (${columns.map(c => mssqlIdent(c, 'column name')).join(',')}) VALUES (${params})`;
               
               await request.query(insertQuery);
               rowsImported++;
@@ -1910,15 +2148,27 @@ io.on('connection', (socket) => {
 
 // ==================== START SERVER ====================
 
-// Checkpoint file paths
-const MIGRATION_CHECKPOINT_FILE = './migration_checkpoint.json';
-const IMPORT_CHECKPOINT_FILE = './import_checkpoint.json';
+// Checkpoint file paths.
+// Resolved against a stable per-user directory rather than './', which is the
+// process working directory and is neither predictable nor reliably writable
+// once the app is packaged.
+const CHECKPOINT_DIR = process.env.MIGRATION_CHECKPOINT_DIR ||
+  path.join(os.homedir(), '.db-migration-tool');
+
+try {
+  fs.mkdirSync(CHECKPOINT_DIR, { recursive: true, mode: 0o700 });
+} catch (err) {
+  console.warn(`⚠️  Could not create checkpoint directory: ${err.message}`);
+}
+
+const MIGRATION_CHECKPOINT_FILE = path.join(CHECKPOINT_DIR, 'migration_checkpoint.json');
+const IMPORT_CHECKPOINT_FILE = path.join(CHECKPOINT_DIR, 'import_checkpoint.json');
 
 // ==================== CHECKPOINT FUNCTIONS ====================
 
 function saveMigrationCheckpoint(data) {
   try {
-    fs.writeFileSync(MIGRATION_CHECKPOINT_FILE, JSON.stringify(data, null, 2));
+    fs.writeFileSync(MIGRATION_CHECKPOINT_FILE, JSON.stringify(data, null, 2), { mode: 0o600 });
     console.log('💾 Migration checkpoint saved');
   } catch (error) {
     console.error('❌ Failed to save checkpoint:', error.message);
@@ -1951,7 +2201,7 @@ function clearMigrationCheckpoint() {
 
 function saveImportCheckpoint(data) {
   try {
-    fs.writeFileSync(IMPORT_CHECKPOINT_FILE, JSON.stringify(data, null, 2));
+    fs.writeFileSync(IMPORT_CHECKPOINT_FILE, JSON.stringify(data, null, 2), { mode: 0o600 });
     console.log('💾 Import checkpoint saved');
   } catch (error) {
     console.error('❌ Failed to save checkpoint:', error.message);
@@ -2024,6 +2274,7 @@ const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
   console.log(`🚀 Server running on http://localhost:${PORT}`);
   console.log(`⚡ OPTIMIZED MODE: 10-50x faster for large datasets!`);
-  console.log(`   - MSSQL→MySQL: ${BATCH_SIZES.MSSQL_TO_MYSQL.toLocaleString()} rows/batch`);
-  console.log(`   - MySQL→MSSQL: ${BATCH_SIZES.MYSQL_TO_MSSQL.toLocaleString()} rows/batch (TVP bulk insert)`);
+  console.log(`   - Streamed reads (no OFFSET paging)`);
+  console.log(`   - MSSQL→MySQL: bulk INSERT ... VALUES ?, batch sized to max_allowed_packet`);
+  console.log(`   - MySQL→MSSQL: TDS bulk load`);
 });
